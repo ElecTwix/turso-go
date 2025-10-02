@@ -24,13 +24,16 @@
 package turso_go
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 )
 
@@ -106,8 +109,18 @@ func extractEmbeddedLibrary() (string, error) {
 		}
 		extractedPath = filepath.Join(destDir, libName)
 
-		if fi, err := os.Stat(extractedPath); err == nil && fi.Size() > 0 {
+		shaPath := embedPath + ".sha256"
+		expectedSHA, err := readEmbeddedSHA(shaPath)
+		if err != nil {
+			extractErr = err
 			return
+		}
+
+		if fi, err := os.Stat(extractedPath); err == nil && fi.Size() > 0 {
+			matches, err := fileMatchesSHA(extractedPath, expectedSHA)
+			if err == nil && matches {
+				return
+			}
 		}
 
 		// open from embed, write to disk
@@ -132,6 +145,49 @@ func extractEmbeddedLibrary() (string, error) {
 		if runtime.GOOS != "windows" {
 			_ = os.Chmod(extractedPath, 0o755)
 		}
+
+		matches, err := fileMatchesSHA(extractedPath, expectedSHA)
+		if err != nil {
+			extractErr = fmt.Errorf("verify extracted library: %w", err)
+			return
+		}
+		if !matches {
+			extractErr = fmt.Errorf("verify extracted library: checksum mismatch")
+			return
+		}
 	})
 	return extractedPath, extractErr
+}
+
+func readEmbeddedSHA(path string) (string, error) {
+	in, err := embeddedLibs.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open embedded %s: %w", path, err)
+	}
+	defer in.Close()
+
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return "", fmt.Errorf("read embedded %s: %w", path, err)
+	}
+	sha := strings.TrimSpace(string(data))
+	if len(sha) == 0 {
+		return "", fmt.Errorf("embedded checksum %s is empty", path)
+	}
+	return sha, nil
+}
+
+func fileMatchesSHA(path string, expected string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false, err
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	return strings.EqualFold(actual, expected), nil
 }
